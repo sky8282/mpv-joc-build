@@ -302,6 +302,7 @@ meson setup "$MPV_BUILD_WIN" "$MPV_SRC_WIN" \
     -Dstrip=true \
     -Dcplayer=true \
     -Dlibmpv=false \
+    -Dwin32-threads=enabled \
     -Dwasapi=enabled \
     -Dgl=enabled \
     -Dgl-win32=enabled \
