@@ -39,9 +39,24 @@ jobs:
             mingw-w64-x86_64-nasm
             mingw-w64-x86_64-python-jinja
 
+      - name: Restore static deps cache
+        id: cache-win-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/mpv-static-prefix
+          key: win64-static-deps-v1
+
       - name: Build static mpv.exe
         shell: msys2 {0}
         run: bash scripts/build_static_mpv_win64.sh
+
+      - name: Save static deps cache
+        if: always() && steps.cache-win-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:/mpv-static-prefix
+          key: win64-static-deps-v1
 
       - name: Upload mpv-windows-x64 artifact
         uses: actions/upload-artifact@v4
@@ -81,8 +96,23 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install meson ninja pkg-config nasm
 
+      - name: Restore static deps cache (${{ matrix.arch }})
+        id: cache-macos-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}-static-deps-v1
+
       - name: Build static mpv (${{ matrix.arch }})
         run: bash scripts/build_static_mpv_macos.sh ${{ matrix.arch }}
+
+      - name: Save static deps cache (${{ matrix.arch }})
+        if: always() && steps.cache-macos-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}-static-deps-v1
 
       - name: Upload ${{ matrix.artifact_name }} artifact
         uses: actions/upload-artifact@v4
