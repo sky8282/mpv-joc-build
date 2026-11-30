@@ -260,7 +260,7 @@ if [ ! -f "$PREFIX/lib/liblua.a" ]; then
     echo "=== 编译静态 Lua 5.2.4 ==="
     cd "$WORK_DIR/src/lua-5.2.4"
     make -C src clean
-    make -C src liblua.a CC="gcc" MYCFLAGS="$CFLAGS" -j"$JOBS"
+    make -C src liblua.a CC="gcc" MYCFLAGS="$CFLAGS -std=gnu17" -j"$JOBS"
     mkdir -p "$PREFIX/include/lua52"
     cp src/lua.h src/luaconf.h src/lualib.h src/lauxlib.h "$PREFIX/include/lua52/"
     cp src/liblua.a "$PREFIX/lib/liblua.a"
