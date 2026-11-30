@@ -2,28 +2,28 @@
 set -euo pipefail
 
 MPV_SRC="$(cd "${1:-$PWD}" && pwd)"
+MPV_SRC_WIN="$(cygpath -m "$MPV_SRC")"
 OUT_DIR="${2:-$MPV_SRC/dist}"
 OUT_BIN="$OUT_DIR/mpv.exe"
 
-WORK_DIR="/tmp/mpv-static-build"
-PREFIX="/tmp/mpv-static-prefix"
+WORK_DIR="/c/mpv-static-build"
+WORK_DIR_WIN="C:/mpv-static-build"
+PREFIX="/c/mpv-static-prefix"
+PREFIX_WIN="C:/mpv-static-prefix"
 JOBS="$(nproc)"
 
-# 确保 Cargo（GNU 工具链）与 MINGW64 工具链在 PATH 中
 CARGO_BIN="$(cygpath -u "$USERPROFILE")/.cargo/bin"
 export PATH="/mingw64/bin:/usr/bin:$CARGO_BIN:$PATH"
 
 export CC="gcc"
 export CXX="g++"
-export CFLAGS="-O2 -I$PREFIX/include"
-export CXXFLAGS="-O2 -I$PREFIX/include"
-export LDFLAGS="-L$PREFIX/lib"
+export CFLAGS="-O2 -I$PREFIX_WIN/include"
+export CXXFLAGS="-O2 -I$PREFIX_WIN/include"
+export LDFLAGS="-L$PREFIX_WIN/lib"
 
-# 屏蔽系统默认 pkg-config 搜索路径，防止混入 MSYS2 动态库 (.dll.a)
 unset PKG_CONFIG_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH CPPFLAGS
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 
-# 前置检查
 if [ ! -f "$MPV_SRC/meson.build" ]; then
     echo "错误: 找不到 $MPV_SRC/meson.build" >&2
     exit 1
@@ -42,6 +42,13 @@ if [ ! -f "$MPV_SRC/audio/decode/joc_native.h" ]; then
 fi
 
 mkdir -p "$WORK_DIR/src" "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$OUT_DIR"
+
+fix_pc_paths() {
+    for pc in "$PREFIX/lib/pkgconfig/"*.pc; do
+        [ -f "$pc" ] || continue
+        sed -i "s|=$PREFIX|=$PREFIX_WIN|g" "$pc"
+    done
+}
 
 # 0. 编译 Rust 静态库 joc-native (x86_64-pc-windows-gnu)
 echo "=== 编译 Rust 静态库 libjoc_native.a ==="
@@ -68,7 +75,7 @@ download_and_extract() {
     fi
 }
 
-# 1. zlib 1.3.1 (static，Windows 无系统内置 zlib)
+# 1. zlib 1.3.1 (static)
 if [ ! -f "$PREFIX/lib/libz.a" ]; then
     download_and_extract "zlib" \
         "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.xz" \
@@ -80,7 +87,7 @@ if [ ! -f "$PREFIX/lib/libz.a" ]; then
     cp libz.a "$PREFIX/lib/libz.a"
     cp zlib.h zconf.h "$PREFIX/include/"
     cat > "$PREFIX/lib/pkgconfig/zlib.pc" <<EOF
-prefix=$PREFIX
+prefix=$PREFIX_WIN
 exec_prefix=\${prefix}
 libdir=\${exec_prefix}/lib
 includedir=\${prefix}/include
@@ -93,7 +100,7 @@ Cflags: -I\${includedir}
 EOF
 fi
 
-# 2. libiconv 1.17 (static，Windows 无系统内置 iconv)
+# 2. libiconv 1.17 (static)
 if [ ! -f "$PREFIX/lib/libiconv.a" ]; then
     download_and_extract "libiconv" \
         "https://ftpmirror.gnu.org/gnu/libiconv/libiconv-1.17.tar.gz" \
@@ -106,6 +113,7 @@ if [ ! -f "$PREFIX/lib/libiconv.a" ]; then
         --disable-nls
     make -j"$JOBS"
     make install
+    fix_pc_paths
 fi
 
 # 3. FreeType 2.13.3 (static)
@@ -125,9 +133,10 @@ if [ ! -f "$PREFIX/lib/libfreetype.a" ]; then
         --with-brotli=no
     make -j"$JOBS"
     make install
+    fix_pc_paths
 fi
 
-# 4. FriBidi 1.0.16 (static，使用 Meson 自动写入 FRIBIDI_LIB_STATIC 宏)
+# 4. FriBidi 1.0.16 (static)
 if [ ! -f "$PREFIX/lib/libfribidi.a" ]; then
     download_and_extract "fribidi" \
         "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz" \
@@ -136,7 +145,7 @@ if [ ! -f "$PREFIX/lib/libfribidi.a" ]; then
     cd "$WORK_DIR/src/fribidi-1.0.16"
     rm -rf build-static
     meson setup build-static \
-        --prefix="$PREFIX" \
+        --prefix="$PREFIX_WIN" \
         --default-library=static \
         --buildtype=release \
         -Dprefer_static=true \
@@ -155,7 +164,7 @@ if [ ! -f "$PREFIX/lib/libharfbuzz.a" ]; then
     cd "$WORK_DIR/src/harfbuzz"
     rm -rf build-static
     meson setup build-static \
-        --prefix="$PREFIX" \
+        --prefix="$PREFIX_WIN" \
         --default-library=static \
         --buildtype=release \
         --auto-features=disabled \
@@ -186,9 +195,10 @@ if [ ! -f "$PREFIX/lib/libass.a" ]; then
         PKG_CONFIG="pkg-config --static"
     make -j"$JOBS"
     make install
+    fix_pc_paths
 fi
 
-# 7. libplacebo (static, 零第三方外链)
+# 7. libplacebo (static)
 if [ ! -f "$PREFIX/lib/libplacebo.a" ]; then
     if [ ! -d "$WORK_DIR/src/libplacebo" ]; then
         echo "=== 克隆 libplacebo ==="
@@ -198,7 +208,7 @@ if [ ! -f "$PREFIX/lib/libplacebo.a" ]; then
     cd "$WORK_DIR/src/libplacebo"
     rm -rf build-static
     meson setup build-static \
-        --prefix="$PREFIX" \
+        --prefix="$PREFIX_WIN" \
         --default-library=static \
         --buildtype=release \
         --auto-features=disabled \
@@ -210,7 +220,7 @@ if [ ! -f "$PREFIX/lib/libplacebo.a" ]; then
     ninja -C build-static -j"$JOBS" install
 fi
 
-# 8. FFmpeg 7.1.1 (static, Windows 原生硬件解码与 TLS)
+# 8. FFmpeg 7.1.1 (static)
 if [ ! -f "$PREFIX/lib/libavcodec.a" ]; then
     download_and_extract "ffmpeg" \
         "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" \
@@ -234,10 +244,11 @@ if [ ! -f "$PREFIX/lib/libavcodec.a" ]; then
         --enable-d3d11va \
         --enable-dxva2 \
         --pkg-config-flags="--static" \
-        --extra-cflags="-I$PREFIX/include" \
-        --extra-ldflags="-L$PREFIX/lib"
+        --extra-cflags="-I$PREFIX_WIN/include" \
+        --extra-ldflags="-L$PREFIX_WIN/lib"
     make -j"$JOBS"
     make install
+    fix_pc_paths
 fi
 
 # 9. Lua 5.2.4 (static)
@@ -253,7 +264,7 @@ if [ ! -f "$PREFIX/lib/liblua.a" ]; then
     cp src/lua.h src/luaconf.h src/lualib.h src/lauxlib.h "$PREFIX/include/lua52/"
     cp src/liblua.a "$PREFIX/lib/liblua.a"
     cat > "$PREFIX/lib/pkgconfig/lua52.pc" <<EOF
-prefix=$PREFIX
+prefix=$PREFIX_WIN
 exec_prefix=\${prefix}
 libdir=\${exec_prefix}/lib
 includedir=\${prefix}/include/lua52
@@ -266,12 +277,12 @@ Cflags: -I\${includedir}
 EOF
 fi
 
-# 清理 PREFIX 内可能残留的动态库导入文件
 find "$PREFIX/lib" \( -name "*.dll" -o -name "*.dll.a" \) -delete
 
 # 10. 编译单文件 mpv.exe
 echo "=== 编译单文件 mpv.exe ==="
 MPV_BUILD="$WORK_DIR/mpv-build-static"
+MPV_BUILD_WIN="$WORK_DIR_WIN/mpv-build-static"
 rm -rf "$MPV_BUILD"
 
 JOC_EXTRA_ARGS=()
@@ -281,9 +292,9 @@ if [ -f "$OPT_FILE" ] && grep -Eq "option\('joc'" "$OPT_FILE"; then
     JOC_EXTRA_ARGS+=("-Djoc=enabled")
 fi
 
-export LDFLAGS="-L$PREFIX/lib -static -static-libgcc -static-libstdc++"
+export LDFLAGS="-L$PREFIX_WIN/lib -static -static-libgcc -static-libstdc++"
 
-meson setup "$MPV_BUILD" "$MPV_SRC" \
+meson setup "$MPV_BUILD_WIN" "$MPV_SRC_WIN" \
     --buildtype=release \
     --auto-features=disabled \
     -Dprefer_static=true \
@@ -298,12 +309,10 @@ meson setup "$MPV_BUILD" "$MPV_SRC" \
     -Dlua=lua52 \
     -Diconv=enabled \
     -Dzlib=enabled \
-    -Djoc-core-dir="$PREFIX/lib" \
-    -Dc_link_args="['-lws2_32','-luserenv','-lntdll','-lbcrypt']" \
-    -Dcpp_link_args="['-lws2_32','-luserenv','-lntdll','-lbcrypt']" \
+    -Djoc-core-dir="$PREFIX_WIN/lib" \
     ${JOC_EXTRA_ARGS[@]+"${JOC_EXTRA_ARGS[@]}"}
 
-ninja -C "$MPV_BUILD" -j"$JOBS"
+ninja -C "$MPV_BUILD_WIN" -j"$JOBS"
 
 cp "$MPV_BUILD/mpv.exe" "$OUT_BIN"
 
