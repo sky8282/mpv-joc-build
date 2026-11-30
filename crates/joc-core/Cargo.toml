@@ -1,0 +1,10 @@
+[package]
+name = "joc-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only OR MIT"
+description = "E-AC-3 JOC (Dolby Atmos) object reconstruction and stereo rendering (speaker 2.0 / binaural)"
+
+[dependencies]
+flate2 = "1"
+sha2 = "0.10"

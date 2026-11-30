@@ -28,6 +28,7 @@
 
 #include "options/options.h"
 #include "common/msg.h"
+#include "misc/bstr.h"
 #include "options/m_config.h"
 #include "osdep/timer.h"
 #include "osdep/threads.h"
@@ -419,6 +420,19 @@ struct mp_decoder_list *audio_decoder_list(void)
     return list;
 }
 
+static bool decoder_name_listed(const char *list, const char *name)
+{
+    if (!list)
+        return false;
+    bstr sel = bstr0(list);
+    while (sel.len) {
+        bstr item;
+        bstr_split_tok(sel, ",", &item, &sel);
+        if (bstr_equals0(item, name))
+            return true;
+    }
+    return false;
+}
 static bool reinit_decoder(struct priv *p)
 {
     if (p->decoder)
@@ -464,6 +478,25 @@ static bool reinit_decoder(struct priv *p)
                 }
             }
         }
+#if HAVE_JOC
+        /* E-AC-3 JOC through the JustOneCacophony core: --ad=joc renders the
+         * objects (binaural or a speaker layout) instead of letting FFmpeg
+         * downmix.  Opt-in, so default playback is untouched. */
+        if (driver == &ad_lavc && p->codec->codec &&
+            strcmp(p->codec->codec, "eac3") == 0 &&
+            decoder_name_listed(user_list, "joc"))
+        {
+            struct mp_decoder_list *joc_list =
+                talloc_zero(NULL, struct mp_decoder_list);
+            ad_joc.add_decoders(joc_list);
+            if (joc_list->num_entries) {
+                driver = &ad_joc;
+                list = joc_list;
+            } else {
+                talloc_free(joc_list);
+            }
+        }
+#endif
     }
 
     if (!driver)

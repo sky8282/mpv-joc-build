@@ -1771,10 +1771,21 @@ if rst2pdf.found()
 endif
 
 
+# E-AC-3 JOC decoder (ad_joc): links the JustOneCacophony rendering core.
+joc_core_dir = get_option('joc-core-dir')
+if joc_core_dir != ''
+    joc_core = cc.find_library('joc_native', dirs: [joc_core_dir], required: true)
+    dependencies += joc_core
+    sources += files('audio/decode/ad_joc.c', 'audio/decode/joc_eac3.c')
+    joc_enabled = 1
+else
+    joc_enabled = 0
+endif
 # Set config.h
 conf_data = configuration_data()
 conf_data.set_quoted('CONFIGURATION', meson.build_options().strip().replace('\\', '\\\\'))
 conf_data.set_quoted('DEFAULT_OPTICAL_DEVICE', optical_device)
+conf_data.set('HAVE_JOC', joc_enabled)
 
 # Loop over all features in the build, create a define and add them to config.h
 feature_keys = []
