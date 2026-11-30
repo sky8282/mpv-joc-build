@@ -100,17 +100,18 @@ Cflags: -I\${includedir}
 EOF
 fi
 
-# 2. libiconv 1.17 (static)
+# 2. libiconv 1.18 (static)
 if [ ! -f "$PREFIX/lib/libiconv.a" ]; then
     download_and_extract "libiconv" \
-        "https://ftpmirror.gnu.org/gnu/libiconv/libiconv-1.17.tar.gz" \
-        "libiconv-1.17" "tar.gz"
+        "https://ftpmirror.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz" \
+        "libiconv-1.18" "tar.gz"
     echo "=== 编译静态 libiconv ==="
-    cd "$WORK_DIR/src/libiconv-1.17"
+    cd "$WORK_DIR/src/libiconv-1.18"
     ./configure \
         --prefix="$PREFIX" \
         --enable-static --disable-shared \
-        --disable-nls
+        --disable-nls \
+        CFLAGS="$CFLAGS -std=gnu17"
     make -j"$JOBS"
     make install
     fix_pc_paths
