@@ -58,7 +58,7 @@ unsafe impl Send for SendStreamPtr {}
 
 #[no_mangle]
 pub extern "C" fn joc_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -90,18 +90,21 @@ fn open_with_bytes(
     object_delay: u32,
     tail_seconds: f64,
     hrtf: Option<Vec<u8>>,
+    speaker_layout: String,
 ) -> *mut Stream {
     let profile = match profile {
         0 => BinauralProfile::Near,
         2 => BinauralProfile::Far,
         _ => BinauralProfile::Mid,
     };
+    let stream_mode = match mode {
+        1 => Mode::Binaural,
+        2 => Mode::Objects16,
+        _ => Mode::Speaker,
+    };
     let config = StreamConfig {
-        mode: if mode == 1 {
-            Mode::Binaural
-        } else {
-            Mode::Speaker20
-        },
+        mode: stream_mode,
+        speaker_layout,
         gain_db,
         object_delay_samples: object_delay,
         tail_seconds,
@@ -118,8 +121,52 @@ fn open_with_bytes(
     }
 }
 
-/// mode: 0 = speaker 2.0, 1 = binaural
-/// profile: 0 = near, 1 = mid, 2 = far
+unsafe fn parse_layout_arg(layout: *const c_char) -> Result<String, ()> {
+    if layout.is_null() {
+        return Ok(String::from("2.0"));
+    }
+    let Ok(s) = CStr::from_ptr(layout).to_str() else {
+        set_error("invalid UTF-8 in layout");
+        return Err(());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(String::from("2.0"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_open_ex(
+    mode: u32,
+    gain_db: f64,
+    profile: u32,
+    object_delay: u32,
+    tail_seconds: f64,
+    hrtf: *const u8,
+    hrtf_len: usize,
+    layout: *const c_char,
+) -> *mut Stream {
+    let Ok(speaker_layout) = parse_layout_arg(layout) else {
+        return std::ptr::null_mut();
+    };
+    let hrtf_bytes = if hrtf.is_null() || hrtf_len == 0 {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(hrtf, hrtf_len).to_vec())
+    };
+    open_with_bytes(
+        mode,
+        gain_db,
+        profile,
+        object_delay,
+        tail_seconds,
+        hrtf_bytes,
+        speaker_layout,
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn joc_open(
     mode: u32,
@@ -130,24 +177,31 @@ pub unsafe extern "C" fn joc_open(
     hrtf: *const u8,
     hrtf_len: usize,
 ) -> *mut Stream {
-    let hrtf_bytes = if hrtf.is_null() || hrtf_len == 0 {
-        None
-    } else {
-        Some(std::slice::from_raw_parts(hrtf, hrtf_len).to_vec())
-    };
-    open_with_bytes(mode, gain_db, profile, object_delay, tail_seconds, hrtf_bytes)
+    joc_open_ex(
+        mode,
+        gain_db,
+        profile,
+        object_delay,
+        tail_seconds,
+        hrtf,
+        hrtf_len,
+        std::ptr::null(),
+    )
 }
 
-/// 直接从磁盘路径加载 .jochrtf 文件并创建流
 #[no_mangle]
-pub unsafe extern "C" fn joc_open_file(
+pub unsafe extern "C" fn joc_open_file_ex(
     mode: u32,
     gain_db: f64,
     profile: u32,
     object_delay: u32,
     tail_seconds: f64,
     hrtf_path: *const c_char,
+    layout: *const c_char,
 ) -> *mut Stream {
+    let Ok(speaker_layout) = parse_layout_arg(layout) else {
+        return std::ptr::null_mut();
+    };
     let hrtf_bytes = if mode == 1 {
         let query = if hrtf_path.is_null() {
             ""
@@ -182,7 +236,35 @@ pub unsafe extern "C" fn joc_open_file(
         None
     };
 
-    open_with_bytes(mode, gain_db, profile, object_delay, tail_seconds, hrtf_bytes)
+    open_with_bytes(
+        mode,
+        gain_db,
+        profile,
+        object_delay,
+        tail_seconds,
+        hrtf_bytes,
+        speaker_layout,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_open_file(
+    mode: u32,
+    gain_db: f64,
+    profile: u32,
+    object_delay: u32,
+    tail_seconds: f64,
+    hrtf_path: *const c_char,
+) -> *mut Stream {
+    joc_open_file_ex(
+        mode,
+        gain_db,
+        profile,
+        object_delay,
+        tail_seconds,
+        hrtf_path,
+        std::ptr::null(),
+    )
 }
 
 #[no_mangle]
@@ -252,6 +334,34 @@ pub unsafe extern "C" fn joc_push_pcm(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn joc_output_channels(stream: *const Stream) -> u32 {
+    stream.as_ref().map_or(0, |s| s.info().output_channels)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_chmap_cstr(stream: *const Stream) -> *const c_char {
+    let Some(stream) = stream.as_ref() else {
+        return b"\0".as_ptr() as *const c_char;
+    };
+    let bytes: &[u8] = match stream.chmap() {
+        "fl-fr" => b"fl-fr\0",
+        "fl-fr-lfe" => b"fl-fr-lfe\0",
+        "fl-fr-fc-lfe" => b"fl-fr-fc-lfe\0",
+        "5.1" => b"5.1\0",
+        "5.1(side)" => b"5.1(side)\0",
+        "7.1" => b"7.1\0",
+        "fl-fr-fc-lfe-bl-br-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr\0",
+        "fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr\0",
+        "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr\0",
+        "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr\0",
+        "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr\0",
+        "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr\0",
+        _ => b"\0",
+    };
+    bytes.as_ptr() as *const c_char
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn joc_pull(stream: *mut Stream, out: *mut f32, max_frames: usize) -> i32 {
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
@@ -259,10 +369,12 @@ pub unsafe extern "C" fn joc_pull(stream: *mut Stream, out: *mut f32, max_frames
     if out.is_null() && max_frames > 0 {
         return report("null output buffer");
     }
-    let buffer = if max_frames == 0 {
+    let chs = stream.info().output_channels as usize;
+    let total = max_frames.saturating_mul(chs);
+    let buffer = if total == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(out, max_frames * 2)
+        std::slice::from_raw_parts_mut(out, total)
     };
     match stream.pull(buffer, max_frames) {
         Ok(count) => count as i32,
@@ -297,24 +409,34 @@ pub unsafe extern "C" fn joc_set_controls(
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
     };
-    let Some(mut controls) = stream.controls() else {
+    if let Some(mut controls) = stream.controls() {
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        controls.head = head_rotation(finite(yaw), finite(pitch), finite(roll));
+        controls.walk = [finite(x), finite(y), finite(z)];
+        controls.focus = focus;
+        controls.height = height;
+        if !gains.is_null() {
+            for (slot, value) in controls
+                .gains
+                .iter_mut()
+                .zip(std::slice::from_raw_parts(gains, 16))
+            {
+                *slot = f64::from(*value);
+            }
+        }
+        stream.set_controls(&controls);
         return 0;
-    };
-    let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
-    controls.head = head_rotation(finite(yaw), finite(pitch), finite(roll));
-    controls.walk = [finite(x), finite(y), finite(z)];
-    controls.focus = focus;
-    controls.height = height;
+    }
     if !gains.is_null() {
-        for (slot, value) in controls
-            .gains
+        let mut obj_gains = [1.0f64; 16];
+        for (slot, value) in obj_gains
             .iter_mut()
             .zip(std::slice::from_raw_parts(gains, 16))
         {
             *slot = f64::from(*value);
         }
+        stream.set_object_gains(&obj_gains);
     }
-    stream.set_controls(&controls);
     0
 }
 
@@ -326,22 +448,36 @@ pub unsafe extern "C" fn joc_scene(stream: *mut Stream, out: *mut f32) -> i32 {
     if out.is_null() {
         return report("null scene buffer");
     }
-    let (Some(scene), Some(controls)) = (stream.take_scene(), stream.controls()) else {
-        return 0;
-    };
     let out = std::slice::from_raw_parts_mut(out, SCENE_FLOATS);
-    for (index, position) in scene.positions.iter().enumerate() {
-        for axis in 0..3 {
-            out[index * 3 + axis] = position[axis] as f32;
+    if let (Some(scene), Some(controls)) = (stream.take_scene(), stream.controls()) {
+        for (index, position) in scene.positions.iter().enumerate() {
+            for axis in 0..3 {
+                out[index * 3 + axis] = position[axis] as f32;
+            }
         }
+        for (index, level) in scene.levels.iter().enumerate() {
+            out[45 + index] = *level as f32;
+        }
+        for axis in 0..3 {
+            out[61 + axis] = controls.walk[axis] as f32;
+        }
+        return 1;
     }
-    for (index, level) in scene.levels.iter().enumerate() {
-        out[45 + index] = *level as f32;
+    if let Some((positions, levels)) = stream.take_speaker_scene() {
+        for (index, position) in positions.iter().enumerate() {
+            for axis in 0..3 {
+                out[index * 3 + axis] = position[axis] as f32;
+            }
+        }
+        for (index, level) in levels.iter().enumerate() {
+            out[45 + index] = *level as f32;
+        }
+        out[61] = 0.0;
+        out[62] = 0.0;
+        out[63] = 0.0;
+        return 1;
     }
-    for axis in 0..3 {
-        out[61 + axis] = controls.walk[axis] as f32;
-    }
-    1
+    0
 }
 
 #[no_mangle]

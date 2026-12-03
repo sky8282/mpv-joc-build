@@ -8,17 +8,17 @@ use crate::binaural::{BinauralRuntime, Controls, Scene};
 use crate::eac3::{Frame, FrameReader, Next};
 use crate::id14::{self, BedPlan, CrossLayerNotes, FrameParams};
 use crate::jochrtf::{self, Field};
-use crate::oamd::{self, BedAssignment, OamdUpdate};
+use crate::oamd::{self, BedAssignment, OamdUpdate, OBJECTS};
 use crate::objects16;
 use crate::qmf::Renderer as JocKernel;
-use crate::speaker::Speaker20;
+use crate::speaker::{SpeakerLayout, SpeakerRenderer};
 use crate::{fail, ErrorKind, Result, FRAME_SAMPLES, OUTPUT_CHANNELS};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Speaker20,
+    Speaker,
     Binaural,
-    /// Reconstructed `[16][1536]` frames, for the comparison harness.
     Objects16,
 }
 
@@ -31,11 +31,11 @@ pub enum BinauralProfile {
 
 pub struct StreamConfig {
     pub mode: Mode,
+    pub speaker_layout: String,
     pub gain_db: f64,
     pub object_delay_samples: u32,
     pub tail_seconds: f64,
     pub binaural_profile: BinauralProfile,
-    /// `.jochrtf` bytes; required for binaural.
     pub hrtf: Option<Vec<u8>>,
 }
 
@@ -43,6 +43,7 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             mode: Mode::Speaker20,
+            speaker_layout: String::from("2.0"),
             gain_db: 0.0,
             object_delay_samples: 1473,
             tail_seconds: 5.0,
@@ -123,20 +124,28 @@ pub struct Stream {
     bed_input_channels: usize,
     gain: f32,
     kernel: JocKernel,
-    speaker: Speaker20,
+    speaker: SpeakerRenderer,
     binaural: Option<BinauralRuntime>,
     bed5: Vec<f32>,
     lfe: Vec<f32>,
     objects16: Vec<f32>,
     output: Vec<f32>,
     read_offset: usize,
-    objects_queue: Vec<f32>,
     info: StreamInfo,
 }
 
 impl Stream {
     pub fn new(config: StreamConfig) -> Result<Self> {
         let gain = 10f64.powf(config.gain_db / 20.0) as f32;
+        let speaker_layout = match config.mode {
+            Mode::Speaker => SpeakerLayout::parse(&config.speaker_layout)?,
+            _ => SpeakerLayout::default_20(),
+        };
+        let output_channels = match config.mode {
+            Mode::Binaural => 2u32,
+            Mode::Objects16 => OUTPUT_CHANNELS as u32,
+            Mode::Speaker20 | Mode::Speaker => speaker_layout.channels as u32,
+        };
         let binaural = if config.mode == Mode::Binaural {
             let Some(bytes) = config.hrtf.as_deref() else {
                 return fail(
@@ -168,15 +177,14 @@ impl Stream {
             bed_input_channels: 0,
             gain,
             kernel: JocKernel::new(),
-            speaker: Speaker20::new(),
+            speaker: SpeakerRenderer::new(speaker_layout),
             binaural,
             bed5: Vec::new(),
             lfe: Vec::new(),
             objects16: vec![0.0; OUTPUT_CHANNELS * FRAME_SAMPLES],
             output: Vec::new(),
             read_offset: 0,
-            objects_queue: Vec::new(),
-            info: StreamInfo { output_channels: 2, ..StreamInfo::default() },
+            info: StreamInfo { output_channels, ..StreamInfo::default() },
         })
     }
 
@@ -184,26 +192,39 @@ impl Stream {
         self.info
     }
 
-    /// Updates the output gain; the next rendered frame uses the new value.
+    pub fn chmap(&self) -> &'static str {
+        match self.config.mode {
+            Mode::Binaural => "fl-fr",
+            Mode::Objects16 => "",
+            Mode::Speaker20 | Mode::Speaker => self.speaker.layout().chmap,
+        }
+    }
+
     pub fn set_gain_db(&mut self, gain_db: f64) {
         self.config.gain_db = gain_db;
         self.gain = 10f64.powf(gain_db / 20.0) as f32;
     }
 
-    /// Interactive binaural controls (pose, object gains, focus, height); ignored by speaker 2.0.
     pub fn set_controls(&mut self, controls: &Controls) {
         if let Some(binaural) = self.binaural.as_mut() {
             binaural.set_controls(controls);
         }
     }
 
+    pub fn set_object_gains(&mut self, gains: &[f64; OUTPUT_CHANNELS]) {
+        self.speaker.set_gains(gains);
+    }
+
     pub fn controls(&self) -> Option<Controls> {
         self.binaural.as_ref().map(BinauralRuntime::controls)
     }
 
-    /// The binaural objects' positions and levels since the previous call (`None` for speaker 2.0).
     pub fn take_scene(&mut self) -> Option<Scene> {
         self.binaural.as_mut().map(BinauralRuntime::take_scene)
+    }
+
+    pub fn take_speaker_scene(&mut self) -> Option<([[f64; 3]; OBJECTS], [f64; OUTPUT_CHANNELS])> {
+        self.speaker.take_scene()
     }
 
     pub fn reset(&mut self) {
@@ -220,7 +241,6 @@ impl Stream {
         self.bed_read_offset = 0;
         self.output.clear();
         self.read_offset = 0;
-        self.objects_queue.clear();
         self.objects16.fill(0.0);
         self.kernel.reset();
         self.speaker.reset();
@@ -480,7 +500,13 @@ impl Stream {
         let update = if entry.has_update { Some(&entry.update) } else { None };
         let frames_out = self.info.frames_out;
         if self.config.mode == Mode::Objects16 {
-            self.objects_queue.extend_from_slice(&self.objects16);
+            self.output.reserve(FRAME_SAMPLES * OUTPUT_CHANNELS);
+            for sample in 0..FRAME_SAMPLES {
+                for ch in 0..OUTPUT_CHANNELS {
+                    self.output.push(self.objects16[ch * FRAME_SAMPLES + sample]);
+                }
+            }
+            self.info.samples_out += FRAME_SAMPLES as u64;
             self.info.frames_out += 1;
             return Ok(());
         }
@@ -500,7 +526,8 @@ impl Stream {
                 self.output.push(value as f32);
             }
         } else {
-            let mut buffer = vec![0.0f64; FRAME_SAMPLES * 2];
+            let chs = self.speaker.channels();
+            let mut buffer = vec![0.0f64; FRAME_SAMPLES * chs];
             self.speaker.process(&self.objects16, update, &mut buffer);
             self.output.reserve(buffer.len());
             for value in buffer {
@@ -512,26 +539,47 @@ impl Stream {
         Ok(())
     }
 
-    /// Copies whole reconstructed object frames (`[16][1536]` planar) out.
     pub fn pull_objects16(&mut self, out: &mut [f32]) -> Result<usize> {
-        let available = self.objects_queue.len() / OUTPUT_CHANNELS;
-        let count = available.min(out.len() / OUTPUT_CHANNELS) * OUTPUT_CHANNELS;
-        if count != 0 {
-            out[..count].copy_from_slice(&self.objects_queue[..count]);
-            self.objects_queue.drain(..count);
+        let block_len = OUTPUT_CHANNELS * FRAME_SAMPLES;
+        let available_blocks = (self.output.len() - self.read_offset) / block_len;
+        let max_blocks = out.len() / block_len;
+        let blocks = available_blocks.min(max_blocks);
+        for b in 0..blocks {
+            let in_base = self.read_offset + b * block_len;
+            let out_base = b * block_len;
+            for sample in 0..FRAME_SAMPLES {
+                for ch in 0..OUTPUT_CHANNELS {
+                    out[out_base + ch * FRAME_SAMPLES + sample] =
+                        self.output[in_base + sample * OUTPUT_CHANNELS + ch];
+                }
+            }
         }
-        Ok(count / OUTPUT_CHANNELS)
+        if blocks != 0 {
+            self.read_offset += blocks * block_len;
+            if self.read_offset == self.output.len() {
+                self.output.clear();
+                self.read_offset = 0;
+            } else if self.read_offset >= 1 << 20 {
+                self.output.drain(..self.read_offset);
+                self.read_offset = 0;
+            }
+        }
+        Ok(blocks * FRAME_SAMPLES)
     }
 
-    /// Copies interleaved stereo out, up to `frames` frames.  Returns the count.
     pub fn pull(&mut self, out: &mut [f32], frames: usize) -> Result<usize> {
-        let available = (self.output.len() - self.read_offset) / 2;
+        let chs = self.info.output_channels as usize;
+        if chs == 0 {
+            return Ok(0);
+        }
+        let available = (self.output.len() - self.read_offset) / chs;
         let count = available.min(frames);
         if count != 0 {
             let start = self.read_offset;
-            let end = start + count * 2;
-            out[..count * 2].copy_from_slice(&self.output[start..end]);
-            for value in &out[..count * 2] {
+            let samples = count * chs;
+            let end = start + samples;
+            out[..samples].copy_from_slice(&self.output[start..end]);
+            for value in &out[..samples] {
                 let magnitude = f64::from(value.abs());
                 if !value.is_finite() {
                     self.info.non_finite += 1;
@@ -557,7 +605,12 @@ impl Stream {
     }
 
     pub fn buffered_frames(&self) -> usize {
-        (self.output.len() - self.read_offset) / 2
+        let chs = self.info.output_channels as usize;
+        if chs == 0 {
+            0
+        } else {
+            (self.output.len() - self.read_offset) / chs
+        }
     }
 
     /// Renders the frame group that is still pending, without ending the stream.

@@ -1,0 +1,51 @@
+name: Build Static mpv (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Setup MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          path-type: minimal
+          install: >-
+            git
+            make
+            tar
+            curl
+            xz
+            diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-python-jinja
+
+      - name: Build static mpv.exe
+        shell: msys2 {0}
+        run: bash scripts/build_static_mpv_win64.sh
+
+      - name: Upload mpv.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpv-windows-x64
+          path: dist/mpv.exe
+          if-no-files-found: error
