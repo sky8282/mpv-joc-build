@@ -15,6 +15,8 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #else
 #include <arpa/inet.h>
@@ -62,8 +64,11 @@
 const struct m_sub_options ad_joc_conf = {
     .opts = (const m_option_t[]) {
         {"binaural", OPT_BOOL(binaural)},
+        {"output", OPT_CHOICE(output_mode,
+                              {"auto", 0}, {"speaker", 1},
+                              {"binaural", 2}, {"objects16", 3})},
         {"hrtf", OPT_STRING(hrtf), .flags = M_OPT_FILE},
-        {"layout", OPT_STRING(layout), .flags = M_OPT_FILE},
+        {"layout", OPT_STRING(layout)},
         {"mode", OPT_CHOICE(binaural_mode,
                             {"near", 1}, {"far", 2}, {"mid", 3})},
         {"gain-db", OPT_DOUBLE(gain_db), M_RANGE(-60.0, 12.0)},
@@ -75,6 +80,7 @@ const struct m_sub_options ad_joc_conf = {
     .size = sizeof(struct ad_joc_params),
     .defaults = &(const struct ad_joc_params){
         .binaural = true,
+        .output_mode = 0,
         .int24 = false,
         .hrtf = "",
         .layout = "2.0",
@@ -129,10 +135,35 @@ struct joc_scene_packet {
 _Static_assert(sizeof(struct joc_ctrl_packet) == 116, "joc_ctrl_packet size mismatch");
 _Static_assert(sizeof(struct joc_scene_packet) == 280, "joc_scene_packet size mismatch");
 
-#ifndef _WIN32
+#ifdef _WIN32
+typedef SOCKET joc_sock_t;
+#define JOC_INVALID_SOCK INVALID_SOCKET
+#define JOC_UDP_MSG_FLAGS 0
+#define joc_close_sock(s) closesocket(s)
+typedef SRWLOCK joc_mutex_t;
+#define JOC_MUTEX_INIT SRWLOCK_INIT
+#define joc_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define joc_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#else
+typedef int joc_sock_t;
+#define JOC_INVALID_SOCK (-1)
+#define JOC_UDP_MSG_FLAGS MSG_DONTWAIT
+#define joc_close_sock(s) close(s)
+typedef pthread_mutex_t joc_mutex_t;
+#define JOC_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define joc_mutex_lock(m) pthread_mutex_lock(m)
+#define joc_mutex_unlock(m) pthread_mutex_unlock(m)
+#endif
+
 struct joc_udp_hub {
-    pthread_mutex_t lock;
-    int fd;
+    joc_mutex_t lock;
+    joc_sock_t fd;
+#ifdef _WIN32
+    bool wsa_started;
+#endif
     int bound_ctrl_port;
     bool initialized;
     uint64_t ctrl_gen;
@@ -150,8 +181,8 @@ struct joc_udp_hub {
 };
 
 static struct joc_udp_hub g_udp = {
-    .lock = PTHREAD_MUTEX_INITIALIZER,
-    .fd = -1,
+    .lock = JOC_MUTEX_INIT,
+    .fd = JOC_INVALID_SOCK,
     .bound_ctrl_port = -1,
     .height = 1.0,
     .gains = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
@@ -176,26 +207,52 @@ static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_
     if (ctrl_port <= 0 && scene_port <= 0)
         return;
 
-    pthread_mutex_lock(&g_udp.lock);
-    bool need_reopen = (g_udp.fd < 0) ||
-                       (ctrl_port > 0 && g_udp.bound_ctrl_port != ctrl_port);
-    if (need_reopen) {
-        if (g_udp.fd >= 0) {
-            close(g_udp.fd);
-            g_udp.fd = -1;
-            g_udp.bound_ctrl_port = -1;
-        }
-        int sock = socket(AF_INET, SOCK_DGRAM, 0);
-        if (sock < 0) {
-            MP_WARN(log_f, "joc udp socket() failed: %s\n", strerror(errno));
-            pthread_mutex_unlock(&g_udp.lock);
+    joc_mutex_lock(&g_udp.lock);
+#ifdef _WIN32
+    if (!g_udp.wsa_started) {
+        WSADATA wsa;
+        int wsa_err = WSAStartup(MAKEWORD(2, 2), &wsa);
+        if (wsa_err != 0) {
+            MP_WARN(log_f, "joc udp WSAStartup() failed: %d\n", wsa_err);
+            joc_mutex_unlock(&g_udp.lock);
             return;
         }
+        g_udp.wsa_started = true;
+    }
+#endif
+    bool need_reopen = (g_udp.fd == JOC_INVALID_SOCK) ||
+                       (ctrl_port > 0 && g_udp.bound_ctrl_port != ctrl_port);
+    if (need_reopen) {
+        if (g_udp.fd != JOC_INVALID_SOCK) {
+            joc_close_sock(g_udp.fd);
+            g_udp.fd = JOC_INVALID_SOCK;
+            g_udp.bound_ctrl_port = -1;
+        }
+        joc_sock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock == JOC_INVALID_SOCK) {
+#ifdef _WIN32
+            MP_WARN(log_f, "joc udp socket() failed: %d\n", WSAGetLastError());
+#else
+            MP_WARN(log_f, "joc udp socket() failed: %s\n", strerror(errno));
+#endif
+            joc_mutex_unlock(&g_udp.lock);
+            return;
+        }
+#ifdef _WIN32
+        u_long nb = 1;
+        ioctlsocket(sock, FIONBIO, &nb);
+        BOOL connreset = FALSE;
+        DWORD bytes_ret = 0;
+        WSAIoctl(sock, SIO_UDP_CONNRESET, &connreset, sizeof(connreset),
+                 NULL, 0, &bytes_ret, NULL, NULL);
+#else
         int fl = fcntl(sock, F_GETFL, 0);
         if (fl >= 0)
             fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+#endif
         int reuse = 1;
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
+                   (const char *)&reuse, sizeof(reuse));
 
         if (ctrl_port > 0) {
             struct sockaddr_in addr;
@@ -203,11 +260,16 @@ static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = htons((uint16_t)ctrl_port);
-            if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+#ifdef _WIN32
+                MP_WARN(log_f, "joc udp bind(127.0.0.1:%d) failed: %d\n",
+                        ctrl_port, WSAGetLastError());
+#else
                 MP_WARN(log_f, "joc udp bind(127.0.0.1:%d) failed: %s\n",
                         ctrl_port, strerror(errno));
-                close(sock);
-                pthread_mutex_unlock(&g_udp.lock);
+#endif
+                joc_close_sock(sock);
+                joc_mutex_unlock(&g_udp.lock);
                 return;
             }
             g_udp.bound_ctrl_port = ctrl_port;
@@ -221,20 +283,27 @@ static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_
             g_udp.initialized = true;
         }
     }
-    pthread_mutex_unlock(&g_udp.lock);
+    joc_mutex_unlock(&g_udp.lock);
 }
 
 static void udp_drain_controls_locked(void)
 {
-    if (g_udp.fd < 0 || g_udp.bound_ctrl_port <= 0)
+    if (g_udp.fd == JOC_INVALID_SOCK || g_udp.bound_ctrl_port <= 0)
         return;
 
     struct joc_ctrl_packet pkt;
     for (;;) {
-        ssize_t n = recvfrom(g_udp.fd, &pkt, sizeof(pkt), MSG_DONTWAIT, NULL, NULL);
+        int n = (int)recvfrom(g_udp.fd, (char *)&pkt, (int)sizeof(pkt),
+                              JOC_UDP_MSG_FLAGS, NULL, NULL);
         if (n < 0) {
+#ifdef _WIN32
+            int err = WSAGetLastError();
+            if (err == WSAEINTR || err == WSAECONNRESET)
+                continue;
+#else
             if (errno == EINTR)
                 continue;
+#endif
             break;
         }
         if ((size_t)n < sizeof(pkt))
@@ -270,7 +339,6 @@ static void udp_drain_controls_locked(void)
         }
     }
 }
-#endif
 
 struct priv {
     struct mp_decoder public;
@@ -297,6 +365,7 @@ struct priv {
     bool have_pts;
     bool eof;
     bool binaural;
+    uint32_t out_mode;
     bool int24;
     int ctrl_port;
     int scene_port;
@@ -324,7 +393,6 @@ static uint32_t map_binaural_profile(int mpv_mode)
 
 static void poll_and_apply_controls(struct priv *p)
 {
-#ifndef _WIN32
     if (!p->stream || p->ctrl_port <= 0)
         return;
 
@@ -335,7 +403,7 @@ static void poll_and_apply_controls(struct priv *p)
     double focus = 0.0, height = 1.0, gain_db = 0.0;
     float gains[16];
 
-    pthread_mutex_lock(&g_udp.lock);
+    joc_mutex_lock(&g_udp.lock);
     udp_drain_controls_locked();
     if (g_udp.ctrl_gen != p->applied_ctrl_gen) {
         p->applied_ctrl_gen = g_udp.ctrl_gen;
@@ -355,23 +423,19 @@ static void poll_and_apply_controls(struct priv *p)
         gain_db = g_udp.gain_db;
         do_gain = true;
     }
-    pthread_mutex_unlock(&g_udp.lock);
+    joc_mutex_unlock(&g_udp.lock);
 
-    if (do_ctrl && p->binaural) {
+    if (do_ctrl && p->out_mode != JOC_MODE_OBJECTS16) {
         joc_set_controls(p->stream, yaw, pitch, roll, x, y, z, focus, height, gains);
     }
     if (do_gain) {
         joc_set_gain(p->stream, gain_db);
     }
-#else
-    (void)p;
-#endif
 }
 
 static void emit_scene_udp(struct priv *p)
 {
-#ifndef _WIN32
-    if (!p->stream || !p->binaural || p->scene_port <= 0 || p->path != PATH_JOC)
+    if (!p->stream || p->out_mode == JOC_MODE_OBJECTS16 || p->scene_port <= 0 || p->path != PATH_JOC)
         return;
 
     struct joc_scene_packet pkt;
@@ -381,7 +445,7 @@ static void emit_scene_udp(struct priv *p)
 
     pkt.magic = JOC_SCENE_MAGIC;
     pkt.version = JOC_UDP_VERSION;
-    pkt.flags = JOC_SCENE_FLAG_BINAURAL | JOC_SCENE_FLAG_CONFIRMED;
+    pkt.flags = (p->binaural ? JOC_SCENE_FLAG_BINAURAL : 0u) | JOC_SCENE_FLAG_CONFIRMED;
     pkt.profile = p->profile;
 
     if (p->have_pts) {
@@ -394,11 +458,11 @@ static void emit_scene_udp(struct priv *p)
         pkt.pts = 0.0;
     }
 
-    int fd = -1;
-    pthread_mutex_lock(&g_udp.lock);
+    joc_sock_t fd = JOC_INVALID_SOCK;
+    joc_mutex_lock(&g_udp.lock);
     fd = g_udp.fd;
-    pthread_mutex_unlock(&g_udp.lock);
-    if (fd < 0)
+    joc_mutex_unlock(&g_udp.lock);
+    if (fd == JOC_INVALID_SOCK)
         return;
 
     struct sockaddr_in dst;
@@ -406,11 +470,8 @@ static void emit_scene_udp(struct priv *p)
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     dst.sin_port = htons((uint16_t)p->scene_port);
-    (void)sendto(fd, &pkt, sizeof(pkt), MSG_DONTWAIT,
-                 (const struct sockaddr *)&dst, sizeof(dst));
-#else
-    (void)p;
-#endif
+    (void)sendto(fd, (const char *)&pkt, (int)sizeof(pkt), JOC_UDP_MSG_FLAGS,
+                 (const struct sockaddr *)&dst, (int)sizeof(dst));
 }
 
 static int append(struct priv *p, const uint8_t *data, int len)
@@ -871,6 +932,20 @@ static bool ends_with_ci(const char *s, const char *suffix)
     return true;
 }
 
+static bool str_eq_ci(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y)
+            return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 static char *exe_dir(void *ta)
 {
 #ifdef _WIN32
@@ -947,7 +1022,18 @@ static struct mp_decoder *create(struct mp_filter *parent,
     (void)decoder;
     struct priv *p = da->priv;
     struct ad_joc_params *opts = mp_get_config_group(p, da->global, &ad_joc_conf);
-    bool binaural = opts->binaural;
+    const char *layout = (opts->layout && opts->layout[0]) ? opts->layout : "2.0";
+    uint32_t mode = JOC_MODE_BINAURAL;
+    if (opts->output_mode == 1) {
+        mode = JOC_MODE_SPEAKER;
+    } else if (opts->output_mode == 2) {
+        mode = JOC_MODE_BINAURAL;
+    } else if (opts->output_mode == 3) {
+        mode = JOC_MODE_OBJECTS16;
+    } else if (!opts->binaural) {
+        mode = str_eq_ci(layout, "objects16") ? JOC_MODE_OBJECTS16 : JOC_MODE_SPEAKER;
+    }
+    bool binaural = (mode == JOC_MODE_BINAURAL);
     char *hrtf_path = NULL;
     if (binaural) {
         hrtf_path = find_jochrtf(da, opts);
@@ -975,21 +1061,33 @@ static struct mp_decoder *create(struct mp_filter *parent,
     }
 
     p->profile = map_binaural_profile(opts->binaural_mode);
-    p->stream = joc_open_file(binaural ? 1u : 0u,
-                              opts->gain_db,
-                              p->profile,
-                              1473u,
-                              5.0,
-                              binaural ? hrtf_path : NULL);
+    p->stream = joc_open_file_ex(mode,
+                                 opts->gain_db,
+                                 p->profile,
+                                 1473u,
+                                 5.0,
+                                 binaural ? hrtf_path : NULL,
+                                 layout);
     if (!p->stream) {
         MP_ERR(da, "cannot create joc_native stream: %s\n", joc_last_error_cstr());
         talloc_free(da);
         return NULL;
     }
 
-    struct mp_chmap chmap;
-    mp_chmap_from_channels(&chmap, 2);
-    p->out_channels = 2;
+    uint32_t out_ch = joc_output_channels(p->stream);
+    if (out_ch == 0)
+        out_ch = 2;
+    const char *chmap_str = joc_chmap_cstr(p->stream);
+    struct mp_chmap chmap = {0};
+    if (!chmap_str || !chmap_str[0] || !mp_chmap_from_str(&chmap, bstr0(chmap_str)) ||
+        chmap.num != (int)out_ch) {
+        if (out_ch <= 8) {
+            mp_chmap_from_channels(&chmap, (int)out_ch);
+        } else {
+            mp_chmap_set_unknown(&chmap, (int)out_ch);
+        }
+    }
+    p->out_channels = (int)out_ch;
 
     p->fmt = mp_aframe_create();
     mp_aframe_set_format(p->fmt, AF_FORMAT_FLOAT);
@@ -999,6 +1097,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
 
     p->public.f = da;
     p->binaural = binaural;
+    p->out_mode = mode;
     p->codec = codec;
     p->path = PATH_UNDECIDED;
     p->int24 = opts->int24;
@@ -1007,15 +1106,16 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->applied_ctrl_gen = 0;
     p->applied_gain_gen = 0;
 
-#ifndef _WIN32
     udp_ensure_socket(da, p->ctrl_port, p->scene_port);
     poll_and_apply_controls(p);
-#endif
 
+    const char *mode_desc = binaural ? "binaural" :
+                            (mode == JOC_MODE_OBJECTS16 ? "objects16" : layout);
     codec->codec_desc = "E-AC-3 JOC (joc_native renderer)";
-    MP_VERBOSE(da, "renderer: %s (joc_native v%u), 2ch%s%s, ctrl_port=%d, scene_port=%d\n",
-               binaural ? "binaural" : "speaker-2.0",
+    MP_VERBOSE(da, "renderer: %s (joc_native v%u), %dch%s%s, ctrl_port=%d, scene_port=%d\n",
+               mode_desc,
                joc_version(),
+               p->out_channels,
                binaural ? ", hrtf: " : "",
                binaural ? (hrtf_path ? hrtf_path : "embedded:D2.jochrtf") : "",
                p->ctrl_port,

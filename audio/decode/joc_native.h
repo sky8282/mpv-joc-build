@@ -9,6 +9,9 @@ extern "C" {
 #endif
 
 #define JOC_SCENE_FLOATS 64
+#define JOC_MODE_SPEAKER   0u
+#define JOC_MODE_BINAURAL  1u
+#define JOC_MODE_OBJECTS16 2u
 
 typedef struct JocStream JocStream;
 
@@ -44,12 +47,32 @@ JocStream *joc_open(uint32_t mode,
                     const uint8_t *hrtf,
                     size_t hrtf_len);
 
+JocStream *joc_open_ex(uint32_t mode,
+                       double gain_db,
+                       uint32_t profile,
+                       uint32_t object_delay,
+                       double tail_seconds,
+                       const uint8_t *hrtf,
+                       size_t hrtf_len,
+                       const char *layout);
+
 JocStream *joc_open_file(uint32_t mode,
                          double gain_db,
                          uint32_t profile,
                          uint32_t object_delay,
                          double tail_seconds,
                          const char *hrtf_path);
+
+JocStream *joc_open_file_ex(uint32_t mode,
+                            double gain_db,
+                            uint32_t profile,
+                            uint32_t object_delay,
+                            double tail_seconds,
+                            const char *hrtf_path,
+                            const char *layout);
+
+uint32_t joc_output_channels(const JocStream *stream);
+const char *joc_chmap_cstr(const JocStream *stream);
 
 void joc_close(JocStream *stream);
 int32_t joc_reset(JocStream *stream);

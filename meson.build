@@ -1776,6 +1776,13 @@ joc_core_dir = get_option('joc-core-dir')
 if joc_core_dir != ''
     joc_core = cc.find_library('joc_native', dirs: [joc_core_dir], required: true)
     dependencies += joc_core
+    if host_machine.system() == 'windows'
+        foreach win_lib: ['synchronization', 'ws2_32', 'userenv', 'ntdll', 'bcrypt']
+            dependencies += cc.find_library(win_lib, required: true)
+        endforeach
+        dependencies += cc.find_library('stdc++', static: true, required: true)
+        dependencies += cc.find_library('pthread', static: true, required: false)
+    endif
     sources += files('audio/decode/ad_joc.c', 'audio/decode/joc_eac3.c')
     joc_enabled = 1
 else
